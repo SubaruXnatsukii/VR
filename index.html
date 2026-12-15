@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>SK Vision</title>
+<style>
+  :root { color-scheme: dark; --ink:#10233a; --glass:rgba(16,35,58,.78); --text:#f2f7ff; --mark:#ffd23f; }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; overflow: hidden; background: var(--ink); color: var(--text); font: 16px/1.5 system-ui, sans-serif; }
+  video, canvas { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  canvas { pointer-events: none; z-index: 3; }
+  #screen { position: fixed; z-index: 2; border-radius: 14px; overflow: hidden; background: var(--ink); border: 2px solid transparent; display: none; }
+  #screen.held { border-color: var(--mark); }
+  #bar { height: 36px; display: flex; align-items: center; justify-content: center; background: var(--glass); touch-action: none; cursor: grab; font-size: 13px; }
+  iframe { display: block; width: 100%; aspect-ratio: 16/9; border: 0; }
+  #dock { position: fixed; z-index: 4; left: 12px; right: 12px; bottom: calc(12px + env(safe-area-inset-bottom)); display: none; gap: 8px; }
+  input { flex: 1; min-width: 0; padding: 12px; border-radius: 10px; border: 0; background: var(--glass); color: var(--text); font-size: 16px; }
+  button { padding: 12px 18px; border: 0; border-radius: 10px; background: var(--mark); color: var(--ink); font: 600 16px system-ui, sans-serif; }
+  #status { position: fixed; z-index: 4; top: calc(10px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); background: var(--glass); padding: 6px 14px; border-radius: 20px; font-size: 14px; white-space: nowrap; display: none; }
+  #start { position: fixed; inset: 0; z-index: 5; display: flex; flex-direction: column; justify-content: flex-end; align-items: flex-start; gap: 16px; padding: 32px 24px calc(48px + env(safe-area-inset-bottom)); background: var(--ink); }
+  h1 { font-size: 56px; line-height: 1; letter-spacing: -.03em; }
+</style>
+</head>
+<body>
+<video id="cam" playsinline muted autoplay></video>
+<div id="screen">
+  <div id="bar">Pinch or drag to move</div>
+  <iframe id="yt" allow="autoplay; encrypted-media; fullscreen" referrerpolicy="strict-origin-when-cross-origin"></iframe>
+</div>
+<canvas id="hud"></canvas>
+<div id="status"></div>
+<div id="dock">
+  <input id="url" placeholder="Paste a YouTube link" aria-label="YouTube link">
+  <button id="load">Play</button>
+</div>
+<div id="start">
+  <h1>SK Vision</h1>
+  <p>A YouTube screen floating in your room. Pinch to move it; pinch with both hands to resize.</p>
+  <button id="go">Start camera</button>
+  <p id="err" role="alert"></p>
+</div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const cam = $('cam'), hud = $('hud'), ctx = hud.getContext('2d'), box = $('screen');
+const win = { x: innerWidth / 2, y: innerHeight * 0.4, w: Math.min(innerWidth * 0.8, 520) };
+let tracker, lastTime = -1, grab = null;
+const pinched = [false, false];
+
+function place() {
+  const h = win.w * 9 / 16 + 40;
+  win.x = Math.max(0, Math.min(innerWidth, win.x));
+  win.y = Math.max(0, Math.min(innerHeight, win.y));
+  Object.assign(box.style, { width: win.w + 'px', left: win.x - win.w / 2 + 'px', top: win.y - h / 2 + 'px' });
+}
+
+function play(text) {
+  const m = text.match(/(?:v=|youtu\.be\/|shorts\/|live\/|embed\/)([\w-]{11})/) || text.match(/^\s*([\w-]{11})\s*$/);
+  if (!m) return say('That is not a YouTube video link');
+  $('yt').src = `https://www.youtube.com/embed/${m[1]}?playsinline=1&rel=0`;
+}
+
+function say(msg) { $('status').textContent = msg; $('status').style.display = 'block'; }
+
+$('go').onclick = async () => {
+  try {
+    cam.srcObject = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false
+    });
+    await cam.play();
+  } catch (e) {
+    $('err').textContent = 'Camera did not start. Open this page over https and allow camera access.';
+    return;
+  }
+  $('start').style.display = 'none';
+  box.style.display = 'block';
+  $('dock').style.display = 'flex';
+  play('M7lc1UVf-VE');
+  place();
+  say('Loading hand tracking…');
+  try {
+    const base = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+    const { HandLandmarker, FilesetResolver } = await import(base + '/vision_bundle.mjs');
+    tracker = await HandLandmarker.createFromOptions(await FilesetResolver.forVisionTasks(base + '/wasm'), {
+      baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task' },
+      runningMode: 'VIDEO', numHands: 2
+    });
+    say('Show your hand');
+    requestAnimationFrame(loop);
+  } catch (e) {
+    say('Hand tracking failed. Drag with your finger.');
+  }
+};
+
+function loop() {
+  requestAnimationFrame(loop);
+  if (cam.currentTime === lastTime || !cam.videoWidth) return;
+  lastTime = cam.currentTime;
+  const hands = tracker.detectForVideo(cam, performance.now()).landmarks;
+
+  if (hud.width !== innerWidth || hud.height !== innerHeight) { hud.width = innerWidth; hud.height = innerHeight; }
+  ctx.clearRect(0, 0, hud.width, hud.height);
+  const s = Math.max(innerWidth / cam.videoWidth, innerHeight / cam.videoHeight);
+  const dw = cam.videoWidth * s, dh = cam.videoHeight * s;
+  const map = p => ({ x: p.x * dw + (innerWidth - dw) / 2, y: p.y * dh + (innerHeight - dh) / 2 });
+  const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+  const pinches = [];
+  hands.forEach((hand, i) => {
+    const p = hand.map(map);
+    const ratio = dist(p[4], p[8]) / dist(p[0], p[9]);
+    pinched[i] = ratio < (pinched[i] ? 0.5 : 0.3);
+    const tip = { x: (p[4].x + p[8].x) / 2, y: (p[4].y + p[8].y) / 2 };
+    if (pinched[i]) pinches.push(tip);
+    ctx.fillStyle = '#f2f7ff';
+    p.forEach(q => { ctx.beginPath(); ctx.arc(q.x, q.y, 3, 0, 7); ctx.fill(); });
+    ctx.strokeStyle = '#ffd23f'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(tip.x, tip.y, pinched[i] ? 8 : 16, 0, 7); ctx.stroke();
+  });
+  for (let i = hands.length; i < 2; i++) pinched[i] = false;
+
+  if (pinches.length === 2) {
+    const d = dist(pinches[0], pinches[1]);
+    if (grab?.type !== 'size') grab = { type: 'size', d, w: win.w };
+    win.w = Math.max(200, Math.min(innerWidth, grab.w * d / grab.d));
+  } else if (pinches.length === 1) {
+    const t = pinches[0], r = box.getBoundingClientRect();
+    if (grab?.type === 'move') { win.x = t.x + grab.dx; win.y = t.y + grab.dy; }
+    else if (t.x > r.left && t.x < r.right && t.y > r.top && t.y < r.bottom)
+      grab = { type: 'move', dx: win.x - t.x, dy: win.y - t.y };
+  } else grab = null;
+
+  box.classList.toggle('held', !!grab);
+  place();
+}
+
+let drag = null;
+$('bar').onpointerdown = e => { drag = { dx: win.x - e.clientX, dy: win.y - e.clientY }; $('bar').setPointerCapture(e.pointerId); };
+$('bar').onpointermove = e => { if (drag) { win.x = e.clientX + drag.dx; win.y = e.clientY + drag.dy; place(); } };
+$('bar').onpointerup = $('bar').onpointercancel = () => drag = null;
+$('load').onclick = () => play($('url').value);
+$('url').onkeydown = e => { if (e.key === 'Enter') play($('url').value); };
+addEventListener('resize', () => { win.w = Math.min(win.w, innerWidth); place(); });
+</script>
+</body>
+</html>
